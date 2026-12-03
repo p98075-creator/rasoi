@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Order from your table</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,700&family=DM+Sans:wght@400;500;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app" class="app"></div>
+<div id="toast" role="status" aria-live="polite"></div>
+<script type="module">
+import {initializeApp} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+import {getFirestore, doc, getDoc, setDoc, updateDoc, addDoc, collection, query, where, onSnapshot, serverTimestamp}
+  from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+import {firebaseConfig, RESTAURANT as R} from "./config.js";
+
+const db = getFirestore(initializeApp(firebaseConfig));
+const $app = document.getElementById('app');
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const money = n => '₹' + Number(n).toLocaleString('en-IN');
+const nowStr = () => new Date().toLocaleTimeString('en-IN', {hour:'numeric', minute:'2-digit'});
+const newId = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+const ls = {
+  get(k, d){ try{ const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); }catch(e){ return d; } },
+  set(k, v){ try{ localStorage.setItem(k, JSON.stringify(v)); }catch(e){} }
+};
+let toastTimer;
+function toast(msg){ const el = document.getElementById('toast'); el.textContent = msg; el.classList.add('show'); clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove('show'), 2400); }
+
+const params = new URLSearchParams(location.search);
+const table = parseInt(params.get('t'), 10);
+const validTable = table >= 1 && table <= R.tables;
+const tid = `${R.id}_${table}`;
+const CATS = [...new Set(R.menu.map(m => m.cat))];
+const find = id => R.menu.find(m => m.id === id);
+
+const S = {
+  T: null, orders: [], tab: 'menu', cat: CATS[0], cart: ls.get('cart_' + tid, {}), note: '',
+  payOpen: false, rating: 0, reviewText: '', loading: true, error: '', busy: false
+};
+let unsubOrders = null, watchedSid = null;
+
+function saveCart(){ ls.set('cart_' + tid, S.cart); }
+function ts(o){ return o.createdAt && o.createdAt.toMillis ? o.createdAt.toMillis() : Date.now(); }
+function bill(){
+  const items = S.orders.filter(o => !o.closed).flatMap(o => o.items);
+  const sub = items.reduce((a, i) => a + i.price * i.qty, 0);
+  const gst = Math.round(sub * R.gstPct / 100);
+  return {sub, gst, total: sub + gst, count: items.length};
+}
+const payState = () => (S.T && S.T.pay) || 'none';
+const locked = () => payState() !== 'none';
+
+/* ---------- start ---------- */
+async function start(){
+  try{
+    const ref = doc(db, 'tables', tid);
+    const snap = await getDoc(ref);
+    const d = snap.exists() ? snap.data() : null;
+    if(!d){
+      await setDoc(ref, {rid: R.id, table, sessionId: newId(), pay: 'none', payAmt: 0, paidAt: 0});
+    }else if(d.pay === 'paid' && Date.now() - (d.paidAt || 0) > 15 * 60 * 1000){
+      await updateDoc(ref, {sessionId: newId(), pay: 'none', payAmt: 0, paidAt: 0});
+    }
+    onSnapshot(ref, s => {
+      S.T = s.data();
+      S.loading = false;
+      if(S.T && S.T.sessionId !== watchedSid) watchOrders(S.T.sessionId);
+      render();
+    }, err => { S.loading = false; S.error = 'Could not connect. Check your internet and refresh.'; render(); });
+  }catch(e){
+    S.loading = false; S.error = 'Could not open this table. Check your internet and refresh.'; render();
+  }
+}
+function watchOrders(sid){
+  if(unsubOrders) unsubOrders();
+  if(watchedSid && watchedSid !== sid){ S.cart = {}; saveCart(); }
+  watchedSid = sid;
+  unsubOrders = onSnapshot(query(collection(db, 'orders'), where('sessionId', '==', sid)), qs => {
+    S.orders = qs.docs.map(d => ({id: d.id, ...d.data()})).sort((a, b) => ts(a) - ts(b));
+    render();
+  });
+}
+
+/* ---------- views ---------- */
+function menuHTML(){
+  const items = R.menu.filter(m => m.cat === S.cat).map(m => {
+    const q = S.cart[m.id] || 0;
+    const ctl = q
+      ? `<div class="step"><button data-act="sub" data-id="${m.id}" aria-label="Remove one ${esc(m.name)}">−</button><span>${q}</span><button data-act="add" data-id="${m.id}" aria-label="Add one ${esc(m.name)}">+</button></div>`
+      : `<button class="add" data-act="add" data-id="${m.id}" ${locked() ? 'disabled' : ''}>Add</button>`;
+    return `<div class="item"><span class="dot ${m.veg ? '' : 'nv'}" title="${m.veg ? 'Veg' : 'Non-veg'}"></span>
+      <div><div class="iname">${esc(m.name)}</div><div class="idesc">${esc(m.desc)}</div></div>
+      <div class="act"><span class="price">${money(m.price)}</span>${ctl}</div></div>`;
+  }).join('');
+  const chips = CATS.map(c => `<button class="chip" data-act="cat" data-id="${esc(c)}" aria-pressed="${c === S.cat}">${esc(c)}</button>`).join('');
+  const banner = locked() ? `<div class="banner">Your bill is ${payState() === 'paid' ? 'closed' : 'requested'}. Open the Orders tab to continue.</div>` : '';
+  return `${banner}<div class="chips">${chips}</div>${items}`;
+}
+function cartHTML(){
+  const ids = Object.keys(S.cart);
+  if(!ids.length) return `<div class="card muted">Your cart is empty. Add something from the menu.</div><button class="btn block" data-act="tab" data-id="menu">Go to menu</button>`;
+  let sub = 0;
+  const lines = ids.map(id => { const m = find(id); if(!m) return ''; const q = S.cart[id]; sub += m.price * q;
+    return `<div class="row" style="padding:6px 0"><span>${q} × ${esc(m.name)}</span><span>${money(m.price * q)}</span></div>`; }).join('');
+  const gst = Math.round(sub * R.gstPct / 100);
+  return `<div class="card">${lines}${R.gstPct ? `<div class="row muted small"><span>GST ${R.gstPct}%</span><span>${money(gst)}</span></div>` : ''}<div class="row total"><span>Total</span><span>${money(sub + gst)}</span></div></div>
+    <label class="small muted" for="note">Note for the kitchen (optional)</label>
+    <textarea id="note" data-in="note" placeholder="Less spicy, no onion...">${esc(S.note)}</textarea>
+    <div style="height:10px"></div>
+    <button class="btn primary block" data-act="place" ${S.busy || locked() ? 'disabled' : ''}>${S.busy ? 'Sending...' : 'Place order for Table ' + table}</button>
+    <p class="small muted" style="text-align:center">No payment needed now. Pay after your meal.</p>`;
+}
+function ordersHTML(){
+  const st = payState();
+  if(st === 'paid'){
+    const reviewed = ls.get('rev_' + S.T.sessionId, false);
+    const stars = [1,2,3,4,5].map(n => `<button class="${n <= S.rating ? 'on' : ''}" data-act="star" data-id="${n}" aria-label="${n} star${n > 1 ? 's' : ''}">★</button>`).join('');
+    const review = reviewed
+      ? `<div class="card"><b>Thanks for your review.</b></div>`
+      : `<div class="card"><b>How was your meal?</b><div class="stars" role="group" aria-label="Rating">${stars}</div>
+         <label class="small muted" for="rv">Say a few words (optional)</label>
+         <textarea id="rv" data-in="rv" placeholder="Food, service, anything...">${esc(S.reviewText)}</textarea>
+         <div style="height:10px"></div><button class="btn brand block" data-act="review" ${S.rating && !S.busy ? '' : 'disabled'}>Submit review</button></div>`;
+    return `<div class="banner good"><b>Payment received: ${money(S.T.payAmt || 0)}</b><br>Thank you for dining with us.</div>${review}
+      <button class="btn block" data-act="newVisit">Start a new order</button>`;
+  }
+  const mine = S.orders.filter(o => !o.closed);
+  if(!mine.length) return `<div class="card muted">No orders yet. Your orders and their live status will show here.</div>`;
+  const list = mine.map(o => `<div class="card"><div class="row"><b>Order ${esc(o.time || '')}</b><span class="pill ${o.status}">${o.status}</span></div>
+     ${o.items.map(i => `<div class="row small"><span>${i.qty} × ${esc(i.name)}</span><span>${money(i.qty * i.price)}</span></div>`).join('')}</div>`).join('');
+  const b = bill();
+  const payBtn = st === 'pending'
+    ? `<div class="banner">Waiting for the restaurant to confirm your payment...</div>`
+    : `<button class="btn primary block" data-act="payOpen">Pay bill ${money(b.total)}</button>`;
+  return `${list}<div class="card"><div class="row muted small"><span>Subtotal</span><span>${money(b.sub)}</span></div>
+    ${R.gstPct ? `<div class="row muted small"><span>GST ${R.gstPct}%</span><span>${money(b.gst)}</span></div>` : ''}
+    <div class="row total"><span>Bill total</span><span>${money(b.total)}</span></div></div>${payBtn}`;
+}
+function paySheet(){
+  const b = bill();
+  const upi = `upi://pay?pa=${encodeURIComponent(R.upiId)}&pn=${encodeURIComponent(R.upiName)}&am=${b.total}&cu=INR&tn=${encodeURIComponent('Table ' + table)}`;
+  return `<div class="sheet"><div class="sheet-in">
+    <h3 style="font-size:20px">Pay ${money(b.total)}</h3>
+    <p class="small muted" style="margin:4px 0 12px">Step 1: pay in your UPI app. Step 2: come back here and tap "I have paid".</p>
+    <a class="btn primary block" href="${upi}">1. Open UPI app to pay</a>
+    <div style="height:8px"></div>
+    <button class="btn brand block" data-act="payNow" ${S.busy ? 'disabled' : ''}>2. I have paid</button>
+    <div style="height:8px"></div><button class="btn ghost block" data-act="payClose">Cancel</button>
+  </div></div>`;
+}
+function render(){
+  const keep = document.querySelector('.screen');
+  const top = keep ? keep.scrollTop : 0;
+  if(!validTable){
+    const links = Array.from({length: R.tables}, (_, i) => `<a href="?t=${i + 1}">${i + 1}</a>`).join('');
+    $app.innerHTML = `<div class="top"><div class="rname">${esc(R.name)}</div></div><div class="screen"><h3 style="font-size:20px">Which table are you at?</h3><p class="muted">Scan the QR code on your table, or pick your table number.</p><div class="tgrid">${links}</div></div>`;
+    return;
+  }
+  if(S.loading){ $app.innerHTML = `<div class="top"><div class="rname">${esc(R.name)}</div></div><div class="screen muted">Opening Table ${table}...</div>`; return; }
+  if(S.error){ $app.innerHTML = `<div class="top"><div class="rname">${esc(R.name)}</div></div><div class="screen"><div class="banner bad">${esc(S.error)}</div><button class="btn block" onclick="location.reload()">Refresh</button></div>`; return; }
+  const count = Object.values(S.cart).reduce((a, b) => a + b, 0);
+  const callAt = ls.get('call_' + tid, 0);
+  const called = Date.now() - callAt < 2 * 60 * 1000;
+  const body = S.tab === 'menu' ? menuHTML() : S.tab === 'cart' ? cartHTML() : ordersHTML();
+  const nav = [['menu','Menu'], ['cart', 'Cart' + (count ? ` (${count})` : '')], ['orders','Orders and bill']]
+    .map(([k, l]) => `<button data-act="tab" data-id="${k}" ${S.tab === k ? 'aria-current="page"' : ''}>${l}</button>`).join('');
+  $app.innerHTML = `<div class="top"><div><div class="rname">${esc(R.name)}</div><div class="tinfo">Table ${table}</div></div>
+    <button class="btn small" data-act="call" ${called ? 'disabled' : ''}>${called ? 'Waiter notified' : 'Call waiter'}</button></div>
+    <div class="screen">${body}</div><nav class="bottom" aria-label="Sections">${nav}</nav>${S.payOpen ? paySheet() : ''}`;
+  const sc = document.querySelector('.screen'); if(sc && keepScroll) sc.scrollTop = top;
+  keepScroll = true;
+}
+let keepScroll = true;
+
+/* ---------- actions ---------- */
+async function act(a, id){
+  try{
+    switch(a){
+      case 'cat': S.cat = id; keepScroll = false; break;
+      case 'tab': S.tab = id; keepScroll = false; break;
+      case 'add': if(locked()) return; S.cart[id] = (S.cart[id] || 0) + 1; saveCart(); break;
+      case 'sub': S.cart[id] = (S.cart[id] || 0) - 1; if(S.cart[id] <= 0) delete S.cart[id]; saveCart(); break;
+      case 'place': {
+        const items = Object.keys(S.cart).map(k => { const m = find(k); return m ? {id: k, name: m.name, qty: S.cart[k], price: m.price} : null; }).filter(Boolean);
+        if(!items.length || locked()) return;
+        S.busy = true; render();
+        await addDoc(collection(db, 'orders'), {rid: R.id, table, sessionId: S.T.sessionId, items, note: S.note.trim(), status: 'New', closed: false, createdAt: serverTimestamp(), time: nowStr()});
+        S.cart = {}; saveCart(); S.note = ''; S.tab = 'orders'; keepScroll = false;
+        toast('Order sent to the kitchen'); break; }
+      case 'call':
+        await addDoc(collection(db, 'calls'), {rid: R.id, table, done: false, createdAt: serverTimestamp(), time: nowStr()});
+        ls.set('call_' + tid, Date.now()); toast('Waiter has been notified'); setTimeout(render, 2 * 60 * 1000 + 500); break;
+      case 'payOpen': S.payOpen = true; break;
+      case 'payClose': S.payOpen = false; break;
+      case 'payNow':
+        S.busy = true; render();
+        await updateDoc(doc(db, 'tables', tid), {pay: 'pending', payAmt: bill().total});
+        S.payOpen = false; toast('Restaurant has been told. Waiting for confirmation'); break;
+      case 'star': S.rating = +id; break;
+      case 'review':
+        S.busy = true; render();
+        await addDoc(collection(db, 'reviews'), {rid: R.id, table, rating: S.rating, text: S.reviewText.trim(), createdAt: serverTimestamp(), time: nowStr()});
+        ls.set('rev_' + S.T.sessionId, true); S.rating = 0; S.reviewText = ''; toast('Review sent'); break;
+      case 'newVisit':
+        await updateDoc(doc(db, 'tables', tid), {sessionId: newId(), pay: 'none', payAmt: 0, paidAt: 0});
+        S.tab = 'menu'; S.rating = 0; S.reviewText = ''; keepScroll = false; break;
+    }
+  }catch(e){
+    toast('Something went wrong. Check your internet and try again.');
+  }
+  S.busy = false;
+  render();
+}
+document.addEventListener('click', e => { const b = e.target.closest('[data-act]'); if(!b || b.disabled) return; act(b.dataset.act, b.dataset.id); });
+document.addEventListener('input', e => {
+  const k = e.target.dataset && e.target.dataset.in;
+  if(k === 'note') S.note = e.target.value;
+  if(k === 'rv') S.reviewText = e.target.value;
+});
+
+if(validTable){ render(); start(); } else { render(); }
+</script>
+</body>
+</html>
