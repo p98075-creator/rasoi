@@ -26,6 +26,7 @@ const db = getFirestore(app);
 const root = document.getElementById('root');
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const money = n => '₹' + Number(n).toLocaleString('en-IN');
+const priceOf = i => { const m = R.menu.find(x => x.id === i.id); return m ? m.price : i.price; };
 const NEXT = {New: 'Preparing', Preparing: 'Ready', Ready: 'Served'};
 const NEXT_LABEL = {New: 'Accept and start cooking', Preparing: 'Mark ready', Ready: 'Mark served'};
 const RANK = {New: 0, Preparing: 1, Ready: 2, Served: 3};
@@ -76,7 +77,7 @@ onAuthStateChanged(auth, u => {
 });
 
 function sessionTotal(sid){
-  const sub = D.orders.filter(o => o.sessionId === sid).flatMap(o => o.items).reduce((a, i) => a + i.price * i.qty, 0);
+  const sub = D.orders.filter(o => o.sessionId === sid).flatMap(o => o.items).reduce((a, i) => a + priceOf(i) * i.qty, 0);
   return sub + Math.round(sub * R.gstPct / 100);
 }
 function startOfToday(){ const d = new Date(); d.setHours(0,0,0,0); return d.getTime(); }
@@ -99,10 +100,10 @@ function dashHTML(){
    + pays.map(t => `<div class="alert pay"><div><b>Table ${t.table} says paid ${money(sessionTotal(t.sessionId))}</b><div class="small muted">Check your UPI app, then confirm</div></div>
       <div class="btns"><button class="btn small brand" data-act="payConfirm" data-id="${t.id}">Payment received</button><button class="btn small" data-act="payReject" data-id="${t.id}">Not received</button></div></div>`).join('');
   const orders = [...D.orders].sort((a, b) => (RANK[a.status] - RANK[b.status]) || (ts(a) - ts(b))).map(o => {
-    const total = o.items.reduce((a, i) => a + i.price * i.qty, 0);
+    const total = o.items.reduce((a, i) => a + priceOf(i) * i.qty, 0);
     const action = NEXT[o.status] ? `<button class="btn small ${o.status === 'New' ? 'primary' : 'brand'}" data-act="status" data-id="${o.id}">${NEXT_LABEL[o.status]}</button>` : `<span class="muted small">Waiting for bill</span>`;
     return `<div class="order ${o.status}"><div class="order-h"><b>Table ${o.table}</b><span><span class="pill ${o.status}">${o.status}</span> <span class="small muted">${esc(o.time || '')}</span></span></div>
-      <ul class="lines">${o.items.map(i => `<li><span>${i.qty} × ${esc(i.name)}</span><span class="muted">${money(i.qty * i.price)}</span></li>`).join('')}</ul>
+      <ul class="lines">${o.items.map(i => `<li><span>${i.qty} × ${esc(i.name)}</span><span class="muted">${money(i.qty * priceOf(i))}</span></li>`).join('')}</ul>
       ${o.note ? `<div class="note">Note: ${esc(o.note)}</div>` : ''}
       <div class="row"><span class="muted small">Items total ${money(total)}</span>${action}</div></div>`; }).join('');
   const rv = [...D.reviews].sort((a, b) => ts(b) - ts(a));
