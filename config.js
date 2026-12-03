@@ -14,7 +14,7 @@ export const RESTAURANT = {
   tables: 8,                 // number of tables (QR codes 1 to 8)
   gstPct: 5,                 // set 0 if you do not charge GST
   upiId: "9807584508@ibl", // <-- put your real UPI ID here
-  upiName: "Rasoi Junction",
+  upiName: "Prateek Mishra",
   menu: [
     { id: "a1", cat: "Starters", name: "Paneer Tikka", desc: "Charred cottage cheese, mint chutney", price: 240, veg: true },
     { id: "a2", cat: "Starters", name: "Crispy Corn", desc: "Tossed with pepper and spring onion", price: 180, veg: true },
