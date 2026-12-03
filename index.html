@@ -36,6 +36,7 @@ const validTable = table >= 1 && table <= R.tables;
 const tid = `${R.id}_${table}`;
 const CATS = [...new Set(R.menu.map(m => m.cat))];
 const find = id => R.menu.find(m => m.id === id);
+const priceOf = i => { const m = find(i.id); return m ? m.price : i.price; };
 
 const S = {
   T: null, orders: [], tab: 'menu', cat: CATS[0], cart: ls.get('cart_' + tid, {}), note: '',
@@ -47,7 +48,7 @@ function saveCart(){ ls.set('cart_' + tid, S.cart); }
 function ts(o){ return o.createdAt && o.createdAt.toMillis ? o.createdAt.toMillis() : Date.now(); }
 function bill(){
   const items = S.orders.filter(o => !o.closed).flatMap(o => o.items);
-  const sub = items.reduce((a, i) => a + i.price * i.qty, 0);
+  const sub = items.reduce((a, i) => a + priceOf(i) * i.qty, 0);
   const gst = Math.round(sub * R.gstPct / 100);
   return {sub, gst, total: sub + gst, count: items.length};
 }
@@ -131,7 +132,7 @@ function ordersHTML(){
   const mine = S.orders.filter(o => !o.closed);
   if(!mine.length) return `<div class="card muted">No orders yet. Your orders and their live status will show here.</div>`;
   const list = mine.map(o => `<div class="card"><div class="row"><b>Order ${esc(o.time || '')}</b><span class="pill ${o.status}">${o.status}</span></div>
-     ${o.items.map(i => `<div class="row small"><span>${i.qty} × ${esc(i.name)}</span><span>${money(i.qty * i.price)}</span></div>`).join('')}</div>`).join('');
+     ${o.items.map(i => `<div class="row small"><span>${i.qty} × ${esc(i.name)}</span><span>${money(i.qty * priceOf(i))}</span></div>`).join('')}</div>`).join('');
   const b = bill();
   const payBtn = st === 'pending'
     ? `<div class="banner">Waiting for the restaurant to confirm your payment...</div>`
@@ -147,7 +148,8 @@ function paySheet(){
     <h3 style="font-size:20px">Pay ${money(b.total)}</h3>
     <p class="small muted" style="margin:4px 0 12px">Step 1: pay in your UPI app. Step 2: come back here and tap "I have paid".</p>
     <a class="btn primary block" href="${upi}">1. Open UPI app to pay</a>
-    <div style="height:8px"></div>
+    <p class="small muted" style="margin:10px 0 6px">App did not open? Copy the UPI ID and pay from any UPI app.</p>
+    <div class="row" style="align-items:center;border:1px dashed var(--line);border-radius:10px;padding:8px 10px;margin-bottom:10px"><b>${esc(R.upiId)}</b><button class="btn small" data-act="copyUpi">Copy UPI ID</button></div>
     <button class="btn brand block" data-act="payNow" ${S.busy ? 'disabled' : ''}>2. I have paid</button>
     <div style="height:8px"></div><button class="btn ghost block" data-act="payClose">Cancel</button>
   </div></div>`;
@@ -196,6 +198,9 @@ async function act(a, id){
         ls.set('call_' + tid, Date.now()); toast('Waiter has been notified'); setTimeout(render, 2 * 60 * 1000 + 500); break;
       case 'payOpen': S.payOpen = true; break;
       case 'payClose': S.payOpen = false; break;
+      case 'copyUpi':
+        try{ await navigator.clipboard.writeText(R.upiId); toast('UPI ID copied'); }catch(e){ toast('Copy failed. Select the ID and copy it.'); }
+        return;
       case 'payNow':
         S.busy = true; render();
         await updateDoc(doc(db, 'tables', tid), {pay: 'pending', payAmt: bill().total});
