@@ -170,8 +170,12 @@ document.addEventListener('submit', async e => {
   if(e.target.id !== 'lf') return;
   e.preventDefault(); unlockAudio();
   S.busy = true; S.loginError = ''; render();
-  try{ await signInWithEmailAndPassword(auth, document.getElementById('em').value.trim(), document.getElementById('pw').value); }
-  catch(err){ S.loginError = 'Wrong email or password.'; }
+  try{ await signInWithEmailAndPassword(auth, document.getElementById('em').value.trim().toLowerCase(), document.getElementById('pw').value); }
+  catch(err){
+    const c = err && err.code ? err.code : String(err);
+    const bad = ['auth/invalid-credential', 'auth/wrong-password', 'auth/user-not-found', 'auth/invalid-email'];
+    S.loginError = (bad.includes(c) ? 'Wrong email or password.' : 'Login failed.') + ' (' + c + ')';
+  }
   S.busy = false; render();
 });
 document.addEventListener('click', unlockAudio, {once: true});
