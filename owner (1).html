@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Owner dashboard</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,700&family=DM+Sans:wght@400;500;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="root"></div>
+<div id="toast" role="status" aria-live="polite" style="bottom:18px"></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script type="module">
+import {initializeApp} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+import {getAuth, signInWithEmailAndPassword, onAuthStateChanged, signOut}
+  from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+import {getFirestore, doc, collection, query, where, onSnapshot, updateDoc, writeBatch}
+  from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+import {firebaseConfig, RESTAURANT as R} from "./config.js";
+
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const root = document.getElementById('root');
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const money = n => '₹' + Number(n).toLocaleString('en-IN');
+const NEXT = {New: 'Preparing', Preparing: 'Ready', Ready: 'Served'};
+const NEXT_LABEL = {New: 'Accept and start cooking', Preparing: 'Mark ready', Ready: 'Mark served'};
+const RANK = {New: 0, Preparing: 1, Ready: 2, Served: 3};
+const ts = o => o.createdAt && o.createdAt.toMillis ? o.createdAt.toMillis() : Date.now();
+let toastTimer;
+function toast(msg){ const el = document.getElementById('toast'); el.textContent = msg; el.classList.add('show'); clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove('show'), 2400); }
+
+let audio = null;
+function unlockAudio(){ try{ audio = audio || new (window.AudioContext || window.webkitAudioContext)(); if(audio.state === 'suspended') audio.resume(); }catch(e){} }
+function beep(){
+  try{
+    if(!audio) return;
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.connect(g); g.connect(audio.destination); o.frequency.value = 880; g.gain.value = .12;
+    o.start(); o.stop(audio.currentTime + .25);
+    setTimeout(() => { try{ const o2 = audio.createOscillator(), g2 = audio.createGain(); o2.connect(g2); g2.connect(audio.destination); o2.frequency.value = 1100; g2.gain.value = .12; o2.start(); o2.stop(audio.currentTime + .25); }catch(e){} }, 300);
+  }catch(e){}
+}
+
+const D = {orders: [], calls: [], tables: [], reviews: [], payments: []};
+const S = {user: null, ready: false, qrOpen: false, loginError: '', busy: false};
+let unsubs = [], first = {};
+
+function listen(name, q, onAdd){
+  first[name] = true;
+  unsubs.push(onSnapshot(q, qs => {
+    D[name] = qs.docs.map(d => ({id: d.id, ...d.data()}));
+    if(!first[name] && onAdd){ qs.docChanges().forEach(ch => { if(ch.type === 'added' || ch.type === 'modified') onAdd(ch); }); }
+    first[name] = false;
+    render();
+  }, err => { toast('Cannot read data: ' + err.code); }));
+}
+function startListening(){
+  const rid = where('rid', '==', R.id);
+  listen('orders', query(collection(db, 'orders'), rid, where('closed', '==', false)), ch => { if(ch.type === 'added' && !ch.doc.metadata.hasPendingWrites) beep(); });
+  listen('calls', query(collection(db, 'calls'), rid, where('done', '==', false)), ch => { if(ch.type === 'added') beep(); });
+  listen('tables', query(collection(db, 'tables'), rid), ch => { if(ch.doc.data().pay === 'pending') beep(); });
+  listen('reviews', query(collection(db, 'reviews'), rid));
+  listen('payments', query(collection(db, 'payments'), rid));
+}
+function stopListening(){ unsubs.forEach(u => u()); unsubs = []; D.orders = D.calls = D.tables = D.reviews = D.payments = []; }
+
+onAuthStateChanged(auth, u => {
+  S.user = u; S.ready = true;
+  stopListening();
+  if(u) startListening();
+  render();
+});
+
+function sessionTotal(sid){
+  const sub = D.orders.filter(o => o.sessionId === sid).flatMap(o => o.items).reduce((a, i) => a + i.price * i.qty, 0);
+  return sub + Math.round(sub * R.gstPct / 100);
+}
+function startOfToday(){ const d = new Date(); d.setHours(0,0,0,0); return d.getTime(); }
+
+/* ---------- views ---------- */
+function loginHTML(){
+  return `<div class="login"><div class="card"><h1 style="font-size:22px;margin-bottom:4px">${esc(R.name)}</h1>
+    <p class="muted" style="margin:0 0 14px">Owner login</p>
+    <form id="lf"><div class="field"><label for="em">Email</label><input id="em" type="email" autocomplete="username" required></div>
+    <div class="field"><label for="pw">Password</label><input id="pw" type="password" autocomplete="current-password" required></div>
+    ${S.loginError ? `<div class="banner bad">${esc(S.loginError)}</div>` : ''}
+    <button class="btn brand block" type="submit" ${S.busy ? 'disabled' : ''}>${S.busy ? 'Signing in...' : 'Sign in'}</button></form></div></div>`;
+}
+function dashHTML(){
+  const newN = D.orders.filter(o => o.status === 'New').length;
+  const cook = D.orders.filter(o => o.status === 'Preparing').length;
+  const pays = D.tables.filter(t => t.pay === 'pending');
+  const collected = D.payments.filter(p => p.at >= startOfToday()).reduce((a, p) => a + p.amount, 0);
+  const alerts = [...D.calls].sort((a, b) => ts(a) - ts(b)).map(c => `<div class="alert"><div><b>Table ${c.table} needs a waiter</b><div class="small muted">${esc(c.time || '')}</div></div><button class="btn small" data-act="callDone" data-id="${c.id}">Done</button></div>`).join('')
+   + pays.map(t => `<div class="alert pay"><div><b>Table ${t.table} says paid ${money(sessionTotal(t.sessionId))}</b><div class="small muted">Check your UPI app, then confirm</div></div>
+      <div class="btns"><button class="btn small brand" data-act="payConfirm" data-id="${t.id}">Payment received</button><button class="btn small" data-act="payReject" data-id="${t.id}">Not received</button></div></div>`).join('');
+  const orders = [...D.orders].sort((a, b) => (RANK[a.status] - RANK[b.status]) || (ts(a) - ts(b))).map(o => {
+    const total = o.items.reduce((a, i) => a + i.price * i.qty, 0);
+    const action = NEXT[o.status] ? `<button class="btn small ${o.status === 'New' ? 'primary' : 'brand'}" data-act="status" data-id="${o.id}">${NEXT_LABEL[o.status]}</button>` : `<span class="muted small">Waiting for bill</span>`;
+    return `<div class="order ${o.status}"><div class="order-h"><b>Table ${o.table}</b><span><span class="pill ${o.status}">${o.status}</span> <span class="small muted">${esc(o.time || '')}</span></span></div>
+      <ul class="lines">${o.items.map(i => `<li><span>${i.qty} × ${esc(i.name)}</span><span class="muted">${money(i.qty * i.price)}</span></li>`).join('')}</ul>
+      ${o.note ? `<div class="note">Note: ${esc(o.note)}</div>` : ''}
+      <div class="row"><span class="muted small">Items total ${money(total)}</span>${action}</div></div>`; }).join('');
+  const rv = [...D.reviews].sort((a, b) => ts(b) - ts(a));
+  const avg = rv.length ? (rv.reduce((a, r) => a + r.rating, 0) / rv.length).toFixed(1) : '-';
+  const revs = rv.slice(0, 10).map(r => `<div class="rev"><div class="row"><b>${'★'.repeat(r.rating)}<span class="muted">${'★'.repeat(5 - r.rating)}</span></b><span class="small muted">Table ${r.table} · ${esc(r.time || '')}</span></div>${r.text ? `<div class="small">${esc(r.text)}</div>` : ''}</div>`).join('');
+  const busyT = new Set(D.orders.map(o => o.table)), payT = new Set(pays.map(t => t.table));
+  const chips = Array.from({length: R.tables}, (_, i) => i + 1).map(t => `<span class="tchip ${payT.has(t) ? 'pay' : busyT.has(t) ? 'busy' : ''}">T${t}${payT.has(t) ? ' · paying' : busyT.has(t) ? ' · active' : ''}</span>`).join('');
+  return `<div class="wrap"><div class="owner-head"><h1>${esc(R.name)} · Kitchen and counter</h1>
+    <div><button class="btn small" data-act="qrOpen">Table QR codes</button> <button class="btn small ghost" data-act="logout">Sign out</button></div></div>
+    <div class="tiles">
+      <div class="tile ${newN ? 'hot' : ''}"><b>${newN}</b><span>New orders</span></div>
+      <div class="tile"><b>${cook}</b><span>In kitchen</span></div>
+      <div class="tile ${D.calls.length ? 'hot' : ''}"><b>${D.calls.length}</b><span>Waiter calls</span></div>
+      <div class="tile"><b>${money(collected)}</b><span>Collected today</span></div>
+    </div>
+    ${alerts ? `<div class="sec">Needs attention</div>${alerts}` : ''}
+    <div class="sec">Tables</div><div class="tchips">${chips}</div>
+    <div class="sec">Orders</div>${orders || '<div class="muted">No open orders.</div>'}
+    <div class="sec">Reviews · average ${avg}</div><div class="card" style="margin:0">${revs || '<span class="muted">No reviews yet.</span>'}</div>
+    </div>${S.qrOpen ? qrModal() : ''}`;
+}
+function baseUrl(){ return location.origin + location.pathname.replace(/owner\.html$/, ''); }
+function qrModal(){
+  const cells = Array.from({length: R.tables}, (_, i) => i + 1).map(t => `<div class="qrcell"><div class="qrbox" id="tq${t}"></div><div><b>${esc(R.name)}</b><br>Table ${t}<br><span class="small muted">Scan to order</span></div></div>`).join('');
+  return `<div class="modal"><div class="modal-in" role="dialog" aria-label="Table QR codes">
+    <h3 style="font-size:20px;margin-bottom:4px" class="noprint">One QR per table</h3>
+    <p class="small muted noprint" style="margin:0 0 12px">Print this page (or take screenshots) and stick one code on each table. Link: ${esc(baseUrl())}?t=1</p>
+    <div class="qrgrid">${cells}</div>
+    <div class="noprint" style="display:flex;gap:8px;margin-top:14px"><button class="btn brand" style="flex:1" data-act="print">Print</button><button class="btn" style="flex:1" data-act="qrClose">Close</button></div></div></div>`;
+}
+function render(){
+  if(!S.ready){ root.innerHTML = '<div class="login muted">Loading...</div>'; return; }
+  if(!S.user){ root.innerHTML = loginHTML(); return; }
+  const y = window.scrollY;
+  root.innerHTML = dashHTML();
+  window.scrollTo(0, y);
+  if(S.qrOpen){ for(let t = 1; t <= R.tables; t++){ const el = document.getElementById('tq' + t); try{ new QRCode(el, {text: baseUrl() + '?t=' + t, width: 120, height: 120, correctLevel: QRCode.CorrectLevel.M}); }catch(e){ el.textContent = baseUrl() + '?t=' + t; } } }
+}
+
+/* ---------- actions ---------- */
+async function act(a, id){
+  try{
+    switch(a){
+      case 'status': { const o = D.orders.find(x => x.id === id); if(o && NEXT[o.status]) await updateDoc(doc(db, 'orders', id), {status: NEXT[o.status]}); break; }
+      case 'callDone': await updateDoc(doc(db, 'calls', id), {done: true}); break;
+      case 'payConfirm': {
+        const t = D.tables.find(x => x.id === id); if(!t) return;
+        const amount = sessionTotal(t.sessionId);
+        const batch = writeBatch(db);
+        D.orders.filter(o => o.sessionId === t.sessionId).forEach(o => batch.update(doc(db, 'orders', o.id), {closed: true}));
+        batch.update(doc(db, 'tables', id), {pay: 'paid', payAmt: amount, paidAt: Date.now()});
+        batch.set(doc(collection(db, 'payments')), {rid: R.id, table: t.table, amount, at: Date.now()});
+        await batch.commit(); toast('Payment confirmed for Table ' + t.table); break; }
+      case 'payReject': await updateDoc(doc(db, 'tables', id), {pay: 'none', payAmt: 0}); toast('Marked as not received'); break;
+      case 'qrOpen': S.qrOpen = true; break;
+      case 'qrClose': S.qrOpen = false; break;
+      case 'print': window.print(); return;
+      case 'logout': await signOut(auth); return;
+    }
+  }catch(e){ toast('Failed: ' + (e.code || e.message)); }
+  render();
+}
+document.addEventListener('click', e => { const b = e.target.closest('[data-act]'); if(!b || b.disabled) return; act(b.dataset.act, b.dataset.id); });
+document.addEventListener('submit', async e => {
+  if(e.target.id !== 'lf') return;
+  e.preventDefault(); unlockAudio();
+  S.busy = true; S.loginError = ''; render();
+  try{ await signInWithEmailAndPassword(auth, document.getElementById('em').value.trim().toLowerCase(), document.getElementById('pw').value); }
+  catch(err){
+    const c = err && err.code ? err.code : String(err);
+    const bad = ['auth/invalid-credential', 'auth/wrong-password', 'auth/user-not-found', 'auth/invalid-email'];
+    S.loginError = (bad.includes(c) ? 'Wrong email or password.' : 'Login failed.') + ' (' + c + ')';
+  }
+  S.busy = false; render();
+});
+document.addEventListener('click', unlockAudio, {once: true});
+render();
+</script>
+</body>
+</html>
